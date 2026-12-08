@@ -13,6 +13,6 @@ jobs:
   review:
     runs-on: ubuntu-latest
     steps:
-      - uses: prathamkedar2006-hash/ghost-reviewer@first-release
+      - uses: prathamkedar2006-hash/ghost-reviewer@v1
         with:
           extra-risk-words: "payment"
