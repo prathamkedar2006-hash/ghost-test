@@ -26,8 +26,9 @@ jobs:
             // Checked in: commit title, PR title, titles of linked issues.
             const RISK_WORDS = /\b(fix|fixes|fixed|bug|bugs|hotfix|incident|crash|timeout|outage|security|vulnerability|revert|patch|workaround)\b/i;
 
-            // Words that mean the old commit was just cleanup (not interesting)
-            const NOISE_WORDS = /\b(typo|typos|format|formatting|lint|linting|prettier|whitespace|indent|indentation|cleanup|clean up)\b/i;
+            // Titles that START like a pure cleanup commit (not interesting), e.g.
+            // "Fix typo in README", "style: format code", "Run prettier", "Cleanup imports"
+            const NOISE_START = /^\W*(?:[\w-]+(?:\([^)]*\))?!?:\s*)?(?:(?:fix(?:es|ed)?|run|apply|ran|applied)\s+)?(?:a\s+|the\s+|some\s+|small\s+|minor\s+)?(?:typos?\b|lint(?:ing)?\b|prettier\b|whitespace\b|indent(?:ation)?\b|clean[\s-]?up\b|format(?:ting|ted)?(?=\s+(?:code|files?|with|using|issues?|errors?)\b|\s*$|\s*[(.,:;]))/i;
 
             const MAX_LINKS = 3;
 
@@ -148,12 +149,13 @@ jobs:
                 const commit = r.commit;
                 const oldPr = commit.associatedPullRequests.nodes[0];
 
-                // Skip boring cleanup commits early (unless the title also mentions a fix)
-                const headline = [commit.messageHeadline, oldPr?.title].filter(Boolean).join(" ");
-                if (!RISK_WORDS.test(headline) && NOISE_WORDS.test(headline)) {
+                // Skip pure cleanup commits (if it came from a PR, the PR title must look like cleanup too)
+                const isNoise = NOISE_START.test(commit.messageHeadline) && (!oldPr || NOISE_START.test(oldPr.title));
+                if (isNoise) {
                   skippedNoise++;
                   continue;
                 }
+                const headline = [commit.messageHeadline, oldPr?.title].filter(Boolean).join(" ");
 
                 const issues = await relatedIssues(commit, oldPr);
 
