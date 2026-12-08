@@ -8,12 +8,16 @@ permissions:
   contents: read
   pull-requests: write
   issues: write
+  models: read
 
 jobs:
   review:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/github-script@v7
+        env:
+          MODELS_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          AI_MODEL: openai/gpt-4.1-mini
         with:
           script: |
             const pr = context.payload.pull_request;
@@ -38,11 +42,57 @@ jobs:
               for (const row of patch.split("\n")) {
                 const hunk = row.match(/^@@ -(\d+)/);
                 if (hunk) { oldLine = parseInt(hunk[1]); continue; }
-                if (row.startsWith("-")) { lines.push(oldLine); oldLine++; }
+                if (row.startsWith("-")) { lines.push({ line: oldLine, code: row.slice(1) }); oldLine++; }
                 else if (row.startsWith("+")) { }
                 else { oldLine++; }
               }
               return lines;
+            }
+
+            // Ask GitHub Models for a one-sentence "why does this line exist"
+            const MAX_AI_CALLS = 5;
+            let aiCalls = 0;
+            async function explainWhy({ file, code, commitMessage, oldPr }) {
+              if (aiCalls >= MAX_AI_CALLS || !process.env.MODELS_TOKEN) return null;
+              aiCalls++;
+              const history = [
+                `File: ${file}`,
+                `Line being removed or changed: ${code.trim()}`,
+                `Commit message that added it: ${commitMessage}`,
+                oldPr ? `Pull request title: ${oldPr.title}` : "",
+                oldPr?.body ? `Pull request description: ${oldPr.body.slice(0, 2000)}` : ""
+              ].filter(Boolean).join("\n");
+              try {
+                const res = await fetch("https://models.github.ai/inference/chat/completions", {
+                  method: "POST",
+                  headers: {
+                    "Content-Type": "application/json",
+                    "Authorization": `Bearer ${process.env.MODELS_TOKEN}`
+                  },
+                  body: JSON.stringify({
+                    model: process.env.AI_MODEL,
+                    temperature: 0.2,
+                    max_tokens: 80,
+                    messages: [
+                      { role: "system", content:
+                        "You explain why a line of code exists, using only the git history given. " +
+                        "Answer in ONE short, plain sentence (max 25 words). " +
+                        "If the history does not explain it, say: \"The history doesn't say why this was added.\" " +
+                        "Never invent reasons." },
+                      { role: "user", content: history }
+                    ]
+                  })
+                });
+                if (!res.ok) {
+                  core.warning(`GitHub Models returned ${res.status}: ${(await res.text()).slice(0, 200)}`);
+                  return null;
+                }
+                const data = await res.json();
+                return data.choices?.[0]?.message?.content?.trim().replace(/\s+/g, " ") || null;
+              } catch (err) {
+                core.warning(`GitHub Models call failed: ${err.message}`);
+                return null;
+              }
             }
 
             const risky = [];
@@ -81,7 +131,7 @@ jobs:
               const ranges = result.repository.object.blame.ranges;
               const seen = new Set();
 
-              for (const line of removed) {
+              for (const { line, code } of removed) {
                 const r = ranges.find(r => line >= r.startingLine && line <= r.endingLine);
                 if (!r || seen.has(r.commit.oid)) continue;
                 seen.add(r.commit.oid);
@@ -107,10 +157,16 @@ jobs:
                   `[${r.commit.oid.slice(0, 7)}](${r.commit.url}) — "${r.commit.messageHeadline}"` +
                   (oldPr ? ` (PR [#${oldPr.number}](${oldPr.url}): ${oldPr.title})` : "");
 
+                // Risky lines get the AI explanation first
+                const why = riskMatch || aiCalls < MAX_AI_CALLS - 2
+                  ? await explainWhy({ file: file.filename, code, commitMessage: r.commit.messageHeadline, oldPr })
+                  : null;
+                const whyLine = why ? `\n  ↳ 🧠 **Why it exists:** ${why}` : "";
+
                 if (riskMatch) {
-                  risky.push(`- ⚠️ ${info}\n  ↳ Mentions **"${riskMatch[0]}"**. This line may have been added to fix a problem.`);
+                  risky.push(`- ⚠️ ${info}\n  ↳ Mentions **"${riskMatch[0]}"**. This line may have been added to fix a problem.${whyLine}`);
                 } else {
-                  normal.push(`- ${info}`);
+                  normal.push(`- ${info}${whyLine}`);
                 }
               }
             }
