@@ -19,6 +19,9 @@ jobs:
             const pr = context.payload.pull_request;
             const { owner, repo } = context.repo;
 
+            // Words that suggest a line was added to fix a problem
+            const RISK_WORDS = /\b(fix|fixes|fixed|bug|bugs|hotfix|incident|crash|timeout|outage|security|vulnerability|revert|patch|workaround)\b/i;
+
             const files = await github.paginate(github.rest.pulls.listFiles, {
               owner, repo, pull_number: pr.number
             });
@@ -36,7 +39,8 @@ jobs:
               return lines;
             }
 
-            const notes = [];
+            const risky = [];
+            const normal = [];
 
             for (const file of files) {
               if (!file.patch || file.status === "added") continue;
@@ -57,7 +61,7 @@ jobs:
                               url
                               messageHeadline
                               associatedPullRequests(first: 1) {
-                                nodes { number title url }
+                                nodes { number title url body }
                               }
                             }
                           }
@@ -74,18 +78,44 @@ jobs:
                 const r = ranges.find(r => line >= r.startingLine && line <= r.endingLine);
                 if (!r || seen.has(r.commit.oid)) continue;
                 seen.add(r.commit.oid);
+
                 const oldPr = r.commit.associatedPullRequests.nodes[0];
-                notes.push(
-                  `- \`${file.filename}\` line ${line}: added in ` +
+
+                // Check commit message + PR title + PR description for risk words
+                const textToCheck = [
+                  r.commit.messageHeadline,
+                  oldPr?.title,
+                  oldPr?.body
+                ].filter(Boolean).join(" ");
+                const match = textToCheck.match(RISK_WORDS);
+
+                const info =
+                  `\`${file.filename}\` line ${line}: added in ` +
                   `[${r.commit.oid.slice(0, 7)}](${r.commit.url}) — "${r.commit.messageHeadline}"` +
-                  (oldPr ? ` (PR [#${oldPr.number}](${oldPr.url}): ${oldPr.title})` : "")
-                );
+                  (oldPr ? ` (PR [#${oldPr.number}](${oldPr.url}): ${oldPr.title})` : "");
+
+                if (match) {
+                  risky.push(`- ⚠️ ${info}\n  ↳ Mentions **"${match[0]}"**. This line may have been added to fix a problem.`);
+                } else {
+                  normal.push(`- ${info}`);
+                }
               }
             }
 
-            if (notes.length > 0) {
-              await github.rest.issues.createComment({
-                owner, repo, issue_number: pr.number,
-                body: `👻 **Ghost Reviewer** — history of the lines you changed:\n\n${notes.join("\n")}`
-              });
+            if (risky.length === 0 && normal.length === 0) return;
+
+            let body = "";
+            if (risky.length > 0) {
+              body += `## ⚠️ Ghost Reviewer: careful!\n\n`;
+              body += `Some lines you changed were added to **fix a bug**. Removing them may bring the bug back.\n\n`;
+              body += risky.join("\n") + "\n\n";
+            } else {
+              body += `## 👻 Ghost Reviewer\n\n`;
             }
+            if (normal.length > 0) {
+              body += `<details><summary>Other history (${normal.length})</summary>\n\n${normal.join("\n")}\n\n</details>`;
+            }
+
+            await github.rest.issues.createComment({
+              owner, repo, issue_number: pr.number, body
+            });
