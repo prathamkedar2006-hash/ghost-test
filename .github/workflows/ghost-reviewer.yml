@@ -2,7 +2,7 @@ name: Ghost Reviewer
 
 on:
   pull_request:
-    types: [opened, synchronize]
+    types: [opened, synchronize, reopened]
 
 permissions:
   contents: read
@@ -19,8 +19,14 @@ jobs:
             const pr = context.payload.pull_request;
             const { owner, repo } = context.repo;
 
+            // Hidden tag so the bot can find its own comment later
+            const MARKER = "<!-- ghost-reviewer -->";
+
             // Words that suggest a line was added to fix a problem
             const RISK_WORDS = /\b(fix|fixes|fixed|bug|bugs|hotfix|incident|crash|timeout|outage|security|vulnerability|revert|patch|workaround)\b/i;
+
+            // Words that mean the old commit was just cleanup (not interesting)
+            const NOISE_WORDS = /\b(typo|typos|format|formatting|lint|linting|prettier|whitespace|indent|indentation|cleanup|clean up)\b/i;
 
             const files = await github.paginate(github.rest.pulls.listFiles, {
               owner, repo, pull_number: pr.number
@@ -41,6 +47,7 @@ jobs:
 
             const risky = [];
             const normal = [];
+            let skippedNoise = 0;
 
             for (const file of files) {
               if (!file.patch || file.status === "added") continue;
@@ -80,42 +87,68 @@ jobs:
                 seen.add(r.commit.oid);
 
                 const oldPr = r.commit.associatedPullRequests.nodes[0];
-
-                // Check commit message + PR title + PR description for risk words
                 const textToCheck = [
                   r.commit.messageHeadline,
                   oldPr?.title,
                   oldPr?.body
                 ].filter(Boolean).join(" ");
-                const match = textToCheck.match(RISK_WORDS);
+
+                const riskMatch = textToCheck.match(RISK_WORDS);
+
+                // Skip boring cleanup commits (unless they also mention a fix)
+                const headline = [r.commit.messageHeadline, oldPr?.title].filter(Boolean).join(" ");
+                if (!riskMatch && NOISE_WORDS.test(headline)) {
+                  skippedNoise++;
+                  continue;
+                }
 
                 const info =
                   `\`${file.filename}\` line ${line}: added in ` +
                   `[${r.commit.oid.slice(0, 7)}](${r.commit.url}) — "${r.commit.messageHeadline}"` +
                   (oldPr ? ` (PR [#${oldPr.number}](${oldPr.url}): ${oldPr.title})` : "");
 
-                if (match) {
-                  risky.push(`- ⚠️ ${info}\n  ↳ Mentions **"${match[0]}"**. This line may have been added to fix a problem.`);
+                if (riskMatch) {
+                  risky.push(`- ⚠️ ${info}\n  ↳ Mentions **"${riskMatch[0]}"**. This line may have been added to fix a problem.`);
                 } else {
                   normal.push(`- ${info}`);
                 }
               }
             }
 
-            if (risky.length === 0 && normal.length === 0) return;
-
-            let body = "";
+            // Build the comment
+            let body = MARKER + "\n";
             if (risky.length > 0) {
               body += `## ⚠️ Ghost Reviewer: careful!\n\n`;
               body += `Some lines you changed were added to **fix a bug**. Removing them may bring the bug back.\n\n`;
               body += risky.join("\n") + "\n\n";
-            } else {
+            } else if (normal.length > 0) {
               body += `## 👻 Ghost Reviewer\n\n`;
+            } else {
+              body += `## ✅ Ghost Reviewer\n\nNo important history found for the lines you changed.\n\n`;
             }
             if (normal.length > 0) {
-              body += `<details><summary>Other history (${normal.length})</summary>\n\n${normal.join("\n")}\n\n</details>`;
+              body += `<details><summary>Other history (${normal.length})</summary>\n\n${normal.join("\n")}\n\n</details>\n\n`;
             }
+            if (skippedNoise > 0) {
+              body += `<sub>Skipped ${skippedNoise} cleanup commit(s) (typo / format / lint).</sub>\n`;
+            }
+            body += `<sub>Last checked: ${pr.head.sha.slice(0, 7)}</sub>`;
 
-            await github.rest.issues.createComment({
-              owner, repo, issue_number: pr.number, body
+            // Find the bot's old comment on this PR
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner, repo, issue_number: pr.number
             });
+            const existing = comments.find(c => c.body && c.body.includes(MARKER));
+
+            const nothingToSay = risky.length === 0 && normal.length === 0;
+
+            if (existing) {
+              // Update instead of posting a duplicate
+              await github.rest.issues.updateComment({
+                owner, repo, comment_id: existing.id, body
+              });
+            } else if (!nothingToSay) {
+              await github.rest.issues.createComment({
+                owner, repo, issue_number: pr.number, body
+              });
+            }
